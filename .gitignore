@@ -5,3 +5,7 @@ share/
 .next/*
 .DS_Store
 next-env.d.ts
+/letters/
+/private/
+/out/
+*.tsbuildinfo

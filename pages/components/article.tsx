@@ -1,65 +1,101 @@
-import React, { useState, useEffect } from "react";
-import { Collapse, Alert } from "react-bootstrap";
-import { decryptLayer } from "../../util/decryption-utils";
-import { Datum, AnswerFrame } from "../../util/model";
-import { getArticleFromDb } from "../../util/data-util";
-import QuestionForm from "./question-form";
-import Base64 from 'crypto-js/enc-base64';
-import Utf8 from 'crypto-js/enc-utf8';
-import styles from '../styles.module.css';
+import React, { useEffect, useRef, useState } from "react";
+import { Alert, Button, Form } from "react-bootstrap";
+import { checkProgress, decryptLetter } from "../../util/letter.mjs";
+import styles from "../styles.module.css";
 
-export default function Article({articleName}) {
-    const [decryptedContent, updateDecryptedContent] = useState<string | null>();
-    const [decryptionError, updateDecryptionError] = useState<string | null>();
-    const [showDecryptionSuccess, setShowDecryptionSuccess] = useState<boolean>(false);
-    const [encryptedFrames, updateEncryptedFrames] = useState<Array<Datum>>([]);
+interface Letter {
+    version: number;
+    questions: string[];
+    checks: string[];
+    salt: string;
+    iv: string;
+    ciphertext: string;
+}
+
+export default function Article({ articleName }: { articleName: string }) {
+    const [letter, setLetter] = useState<Letter>();
+    const [text, setText] = useState<string>();
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+
+    const [accepted, setAccepted] = useState<string[]>([]);
+    const input = useRef<HTMLInputElement>(null);
+    const index = accepted.length;
 
     useEffect(() => {
-        getArticleFromDb(articleName).then((resp) => {
-            updateEncryptedFrames([resp]);
-        })
-    }, []);
+        if (!busy) input.current?.focus();
+    }, [letter, index, busy]);
 
     useEffect(() => {
-        if (encryptedFrames.length > 0 && encryptedFrames.at(-1) && (encryptedFrames.at(-1) as AnswerFrame)?.answer) {
-            updateDecryptedContent(Utf8.stringify(Base64.parse((encryptedFrames.at(-1) as AnswerFrame)?.answer)));
-            setShowDecryptionSuccess(true);
-            setTimeout(() => {
-                setShowDecryptionSuccess(false);
-            }, 3000);
+        if (!window.crypto?.subtle) {
+            setError("Open this page over HTTPS to unlock the letter.");
+            return;
         }
-    }, [encryptedFrames]);
+        const controller = new AbortController();
+        fetch(`/letters/${articleName}`, { signal: controller.signal })
+            .then(response => {
+                if (!response.ok) throw new Error();
+                return response.json();
+            })
+            .then(data => {
+                if (data.version !== 2 || !Array.isArray(data.questions) || !data.questions.length ||
+                    !Array.isArray(data.checks) || data.checks.length !== data.questions.length - 1 ||
+                    !data.questions.every(q => typeof q === "string")) throw new Error();
+                setLetter(data);
+            })
+            .catch(() => {
+                if (!controller.signal.aborted) setError("Unable to load the letter. Please reload the page.");
+            });
+        return () => controller.abort();
+    }, [articleName]);
 
-    const passwordInputHandler = (event) => {
+    async function unlock(event: React.FormEvent<HTMLFormElement>) {
         event.preventDefault();
-        const data = new FormData(event.target);
-        const nextIndexToDecrypt = encryptedFrames.length - 1;
-        const nextPassword = (data.get(nextIndexToDecrypt.toString()) as string)?.toLowerCase();
-        try {
-            const decryptedLayer = decryptLayer(encryptedFrames[nextIndexToDecrypt], nextPassword);
-            if (decryptedLayer) {
-                updateEncryptedFrames(encryptedFrames.concat(decryptedLayer));
-                updateDecryptionError(null);
-            }
-        } catch (e) {
-            console.error(e);
-            updateDecryptionError(e);
+        if (!letter || busy) return;
+        const answer = input.current?.value.trim();
+        if (!answer) {
+            setError("Enter an answer first.");
+            return;
         }
-    };
+        const answers = [...accepted, answer];
+        setBusy(true);
+        setError("");
+        try {
+            if (answers.length === letter.questions.length) {
+                setText(await decryptLetter(letter, answers));
+                setAccepted([]);
+            } else if (await checkProgress(letter, answers)) {
+                setAccepted(answers);
+            } else {
+                setError("That’s not quite right. Try again.");
+            }
+        } catch (err) {
+            setError(err.name === "OperationError"
+                ? "That didn't unlock the letter. Try this answer again."
+                : "Couldn't check your answer. Please reload the page.");
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    if (text !== undefined) return <pre className={styles.letterContainer}>{text}</pre>;
+    if (!letter) return error ? <Alert variant="danger">{error}</Alert> : <p>Loading…</p>;
+    const last = index === letter.questions.length - 1;
     return (
-        <div>
-            <Collapse in={showDecryptionSuccess}>
-                <div>
-                    <Alert key="decryption-successful" variant="success">
-                        Succesfully Decrypted!
-                    </Alert>
-                </div>
-            </Collapse>
-            {decryptedContent == null && <QuestionForm encryptedFrames={encryptedFrames} passwordInputHandler={passwordInputHandler} />}
-            <pre className={styles.letterContainer}>{decryptedContent}</pre>
-            {decryptionError && <Alert key="error" variant="danger">
-                Incorrect!
-            </Alert>}
-        </div>
+        <Form onSubmit={unlock} autoComplete="off" method="post">
+            <p role="status">{index > 0 && `${index} correct · `}Question {index + 1} of {letter.questions.length}</p>
+            {accepted.map((_, i) => (
+                <p key={i} className="text-success">✓ {letter.questions[i]}</p>
+            ))}
+            <Form.Group key={index} className="mb-3" controlId={`answer-${index}`}>
+                <Form.Label>{letter.questions[index]}</Form.Label>
+                <Form.Control ref={input} required disabled={busy} spellCheck={false}
+                    isInvalid={!!error} onChange={() => setError("")} />
+            </Form.Group>
+            {error && <Alert variant="danger">{error}</Alert>}
+            <Button type="submit" disabled={busy}>
+                {busy ? "Checking…" : last ? "Unlock letter" : "Check answer"}
+            </Button>
+        </Form>
     );
 }
